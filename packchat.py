@@ -77,10 +77,11 @@ def _neutral_name(name):
 _LEGACY_NAMES = {}
 
 
-lock = threading.Lock()
+lock = threading.RLock()
 turn_done = threading.Event()
 
 state = {
+    "generation": 0,       # bumped on full reset; invalidates in-flight replies
     "messages": [],        # [{id, user, turn, text}]
     "queue_next": None,    # next agent to inject, or None (waiting for user)
     "paused": True,
@@ -142,6 +143,7 @@ def load_all():
             # the smallest step. Old or incorrect config is not kept.
             if state["budget"] not in BUDGET_STEPS:
                 state["budget"] = BUDGET_STEPS[0]
+            state.setdefault("generation", 0)
         except (json.JSONDecodeError, OSError, UnicodeDecodeError):
             pass
     if os.path.exists(ROOMS_FILE):  # static default seats, state file wins
@@ -198,15 +200,25 @@ def display_name(key):
 def compose_blob(agent):
     """Delta blob: everything the agent has not seen yet, minus her own replies.
 
+    A seat whose session_id changed since its last reply is a fresh session:
+    its Cherry thread is empty, so the read cursor is ignored for that turn
+    and recent room history is replayed - including the seat's own past
+    replies, which the old thread would otherwise be the only holder of.
+    A missing last_seen_session stamp is a legacy save: the cursor was earned
+    in the current session, so it stays a normal delta.
+
     Newest-first accumulation under the bridge's 16 KiB cap: if the unseen
     history is too large, the oldest turns are dropped (the agent's session
     thread and the room transcript still hold them). Prompt-facing names come
     from display_name() so agents see their real names, not agent1/2/3.
     """
-    seen_up_to = rooms[agent].get("last_seen_id", 0)
+    seat = rooms[agent]
+    seen_up_to = seat.get("last_seen_id", 0)
+    fresh_session = ("last_seen_session" in seat
+                     and seat["last_seen_session"] != seat["session_id"])
     blocks = []
     for m in state["messages"]:
-        if m["id"] <= seen_up_to or m["user"] == agent:
+        if not fresh_session and (m["id"] <= seen_up_to or m["user"] == agent):
             continue
         who = display_name(m["user"])
         blocks.append(
@@ -226,7 +238,9 @@ def compose_blob(agent):
         size = len(block.encode("utf-8"))
         if used + size > budget:
             if kept:
-                header = ("[PackMessage]\n\"(older turns trimmed; session thread holds "
+                header = ("[PackMessage]\n\"(older turns trimmed; the room history "
+                          "exceeded the bridge limit)\"\n\n" if fresh_session else
+                          "[PackMessage]\n\"(older turns trimmed; session thread holds "
                           "full history)\"\n\n")
             break
         kept.append(block)
@@ -414,6 +428,11 @@ def chain_runner():
                     return
                 continue
             state["runner"] = agent
+            gen = state["generation"]
+            # Stamp the cursor with the session that actually produced the
+            # reply: a session switched mid-turn must stay fresh for its
+            # replacement even though the old reply is kept in the room.
+            session_at_start = rooms[agent]["session_id"]
         blob = compose_blob(agent)
         node_exe = NODE_EXE
         reply_timeout_ms = 900_000
@@ -421,17 +440,24 @@ def chain_runner():
             text = run_bridge(node_exe, agent, blob, reply_timeout_ms)
         except Exception as exc:  # noqa: BLE001 - surfaced in the UI
             with lock:
+                # Full reset invalidated this turn: leave the new room, its
+                # runner and its completion signal completely untouched.
+                if state["generation"] != gen:
+                    return
                 state["last_error"] = f"{agent}: {exc}"
                 state["runner"] = None
                 state["paused"] = True  # stop the chain on a failed turn
                 save_all()
             return
         with lock:
+            if state["generation"] != gen:
+                return
             mid = next_seq()
             clean = text.strip()
             state["messages"].append({"id": mid, "user": agent, "turn": mid,
                                       "text": clean, "ts": _next_ts()})
             rooms[agent]["last_seen_id"] = mid
+            rooms[agent]["last_seen_session"] = session_at_start
             state["last_error"] = None  # a working turn retires a stale banner
             # User messages queued mid-turn consolidate into ONE message
             # here: after the agent's reply, before the handoff, so the
@@ -447,20 +473,24 @@ def chain_runner():
                 flushed = True
                 state["pass_round"] = []
             if clean.upper() == "PASS":
-                # The agents' gate: recorded in the transcript with ts, but
-                # spends NO budget. One PASS per enabled seat in one lap
-                # fires Pause (threshold = 3 minus disabled seats).
-                if agent not in state["pass_round"]:
-                    state["pass_round"].append(agent)
-                enabled = {u for u in AGENT_ORDER
-                           if rooms[u]["enabled"] and rooms[u]["session_id"]}
-                if enabled and enabled.issubset(state["pass_round"]):
-                    state["paused"] = True
-                    state["runner"] = None
-                    state["queue_next"] = None
-                    save_all()
-                    turn_done.set()
-                    return
+                # A PASS that flushed a newer human message belongs to the
+                # previous conversation: record it, but do not count it toward
+                # the new lap or pause the room on it.
+                if not flushed:
+                    # The agents' gate: recorded in the transcript with ts, but
+                    # spends NO budget. One PASS per enabled seat in one lap
+                    # fires Pause (threshold = 3 minus disabled seats).
+                    if agent not in state["pass_round"]:
+                        state["pass_round"].append(agent)
+                    enabled = {u for u in AGENT_ORDER
+                               if rooms[u]["enabled"] and rooms[u]["session_id"]}
+                    if enabled and enabled.issubset(state["pass_round"]):
+                        state["paused"] = True
+                        state["runner"] = None
+                        state["queue_next"] = None
+                        save_all()
+                        turn_done.set()
+                        return
             else:
                 state["pass_round"] = []  # any real reply resets the lap
                 state["turns_used"] += 1
@@ -480,16 +510,21 @@ def chain_runner():
 
 
 def kick():
-    """Start the runner thread if the room is runnable."""
-    queue = state["queue_next"]
-    if queue not in AGENT_ORDER:  # unknown/legacy junk counts as no handoff
-        queue = None
-    runnable = (not state["paused"] and state["turns_used"] < state["budget"]
-                and (queue is not None
-                     or (state["mode"] == "continuous"
-                         and first_active() is not None)))
-    if runnable and state["runner"] is None:
-        threading.Thread(target=chain_runner, daemon=True).start()
+    """Start the runner thread if the room is runnable.
+
+    The check and the spawn are atomic so concurrent callers cannot start two
+    runners for the same generation.
+    """
+    with lock:
+        queue = state["queue_next"]
+        if queue not in AGENT_ORDER:  # unknown/legacy junk counts as no handoff
+            queue = None
+        runnable = (not state["paused"] and state["turns_used"] < state["budget"]
+                    and (queue is not None
+                         or (state["mode"] == "continuous"
+                             and first_active() is not None)))
+        if runnable and state["runner"] is None:
+            threading.Thread(target=chain_runner, daemon=True).start()
 
 
 def user_send(text):
@@ -531,10 +566,14 @@ def user_send(text):
 
 
 def set_paused(paused):
-    # Pause is the user's manual brake, fully independent of the budget:
-    # resuming after budget exhaustion is allowed - the budget auto-pauses,
-    # it never locks the room.
+    # Pause is the user's manual brake. An exhausted budget keeps the room
+    # paused: Resume must not report "running" while kick() would refuse to
+    # start a turn. Raising the budget or resetting counters lifts the lock.
     with lock:
+        if not paused and state["turns_used"] >= state["budget"]:
+            state["paused"] = True
+            save_all()
+            return False, "Budget expended. Reset counters or raise the budget before resuming."
         state["paused"] = paused
         if not paused:
             state["quiet_paused"] = False  # manual resume retires the cause
@@ -585,11 +624,13 @@ def reset_room(full=False):
     paused - the room belongs to the user again."""
     if full:
         with lock:
+            state["generation"] = state.get("generation", 0) + 1
             state.update(messages=[], queue_next=None, paused=True,
                          turns_used=0, turns_total=0, pending=[],
                          runner=None, last_error=None)
             for u in rooms:
                 rooms[u]["last_seen_id"] = 0
+                rooms[u]["last_seen_session"] = rooms[u].get("session_id", "")
             save_all()
         turn_done.set()
         return True, "room reset (transcript cleared, room paused)"
@@ -603,18 +644,26 @@ def reset_room(full=False):
 def update_seats(seats):
     if not isinstance(seats, dict):
         return False, "body must be {\"seats\": {...}}"
-    for user, seat in seats.items():
-        if user not in rooms:
-            return False, f"unknown seat {user!r}"
-        cur = rooms[user]
-        if "session_id" in seat:
-            cur["session_id"] = str(seat["session_id"]).strip()
-        if "enabled" in seat:
-            cur["enabled"] = bool(seat["enabled"])
-        if "label" in seat:
-            # Display-only name; the neutral key stays canonical.
-            cur["label"] = str(seat["label"]).strip()[:32]
-    save_all()
+    with lock:
+        for user, seat in seats.items():
+            if user not in rooms:
+                return False, f"unknown seat {user!r}"
+            cur = rooms[user]
+            if "session_id" in seat:
+                new_sid = str(seat["session_id"]).strip()
+                if new_sid != cur["session_id"]:
+                    # A different Cherry session starts with an empty thread:
+                    # reset the read cursor and mark the seat fresh so its
+                    # next blob replays recent room history, own replies too.
+                    cur["last_seen_id"] = 0
+                    cur["last_seen_session"] = ""
+                cur["session_id"] = new_sid
+            if "enabled" in seat:
+                cur["enabled"] = bool(seat["enabled"])
+            if "label" in seat:
+                # Display-only name; the neutral key stays canonical.
+                cur["label"] = str(seat["label"]).strip()[:32]
+        save_all()
     return True, "seats updated"
 
 

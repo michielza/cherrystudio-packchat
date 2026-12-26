@@ -2,7 +2,7 @@
 
 Mirrors the pack testing convention: nothing here injects into Cherry Studio;
 run_bridge is stubbed. Run with:
-  python -m pytest test_packchat.py --junitxml=I:/Cherry-Studio-Scratch/pytest-temp/junit-packchat.xml
+  python -m pytest test_packchat.py
 """
 import importlib
 import json
@@ -156,12 +156,14 @@ def test_budget_counts_and_auto_pauses():
     assert pc.state["paused"] is True              # budget exhausted -> auto-pause
 
 
-def test_resume_after_budget_exhaustion_allowed():
-    """user's spec: pause is the manual brake, budget only auto-stops.
-    Resume must be permitted even with the budget spent (no orphan lock)."""
+def test_resume_after_budget_exhaustion_stays_paused(monkeypatch):
+    """Budget cap: an exhausted room stays paused. Resume must not report
+    "running" while kick() would refuse; raising the budget or resetting
+    counters lifts the lock."""
     pc = fresh_room()
     for u in pc.AGENT_ORDER:
         packchat.rooms[u]["session_id"] = "sid-" + u
+    monkeypatch.setattr(packchat, "kick", lambda: None)
 
     def fake_bridge(node_exe, agent, blob, reply_timeout_ms, **kw):
         return f"reply from {agent}"
@@ -172,13 +174,15 @@ def test_resume_after_budget_exhaustion_allowed():
     packchat.state["queue_next"] = "agent1"
     pc.chain_runner()
     assert pc.state["paused"] is True              # auto-stop happened
-    ok, msg = pc.set_paused(False)                 # resume must NOT be refused
+    ok, msg = pc.set_paused(False)                 # refused while exhausted
+    assert ok is False and msg == "Budget expended. Reset counters or raise the budget before resuming."
+    assert pc.state["paused"] is True
+    assert len(pc.state["messages"]) == 1          # no extra turn injected
+    # Raising the budget lifts the lock; resume works again.
+    pc.set_budget(3)
+    ok, msg = pc.set_paused(False)
     assert ok is True and "running" in msg
     assert pc.state["paused"] is False
-    # ...but the exhausted budget still stops the chain from running:
-    pc.chain_runner()
-    assert len(pc.state["messages"]) == 1          # no extra turn injected
-    assert pc.state["paused"] is True              # auto-pauses again
 
 
 def test_pause_holds_queue_without_injection():

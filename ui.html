@@ -134,7 +134,7 @@
   <div class="bar" style="flex-direction:column; align-items:stretch; gap:6px">
     <div id="seatrows"></div>
     <div class="bar"><button id="saveseats" class="primary">Save seats</button>
-    <span class="meta">Changing a session id resets that seat's read cursor so the next blob resends unseen turns.</span></div>
+    <span class="meta">Changing a session id resets that seat's read cursor so the replacement session gets recent room history, including the seat's own past replies, on its next turn.</span></div>
   </div>
 </details>
 <script>
@@ -255,13 +255,16 @@ async function refresh() {
   } else {
     $('quietinfo').style.display = 'none';
   }
-  $('status').textContent = s.paused
-    ? (qhPaused ? `Auto-paused — quiet hours (${qhRange})`
-       : (exhausted ? `Paused — budget exhausted (${budgetUsed}/${s.budget})` : 'Paused'))
-    : (s.runner ? `Running (${modeLabel}) — turn in progress: ${label(s.runner)}`
-       : (s.queue_next ? `Running (${modeLabel}) — waiting: ${label(s.queue_next)}`
-                       : `Running (${modeLabel}) — waiting for your message`));
-  $('bar').className = 'bar ' + (exhausted && s.paused ? 'dead' : (s.paused ? 'paused' : 'running'));
+  // Budget exhaustion locks the room paused: kick() refuses to start a turn,
+  // so the status says why and what lifts it instead of showing "running".
+  $('status').textContent = exhausted
+    ? 'Paused — Budget expended. Reset counters or raise the budget before resuming.'
+    : (s.paused
+       ? (qhPaused ? `Auto-paused — quiet hours (${qhRange})` : 'Paused')
+       : (s.runner ? `Running (${modeLabel}) — turn in progress: ${label(s.runner)}`
+          : (s.queue_next ? `Running (${modeLabel}) — waiting: ${label(s.queue_next)}`
+                          : `Running (${modeLabel}) — waiting for your message`)));
+  $('bar').className = 'bar ' + (exhausted ? 'dead' : (s.paused ? 'paused' : 'running'));
   // Independent readouts: turns taken vs budget consumed vs rounds (3 agent turns each).
   $('turnsinfo').textContent = `turns ${turnsTotal}`;
   $('budgetinfo').textContent = `budget ${budgetUsed}/${s.budget}`;
@@ -277,7 +280,8 @@ async function refresh() {
   $('msginfo').textContent = `${s.messages.length} messages` + (s.last_error ? ` · ${s.last_error}` : '');
   setBudgetValue(+s.budget);
   $('startpause').textContent = s.paused ? (s.messages.length ? 'Resume' : 'Start') : 'Pause';
-  $('startpause').disabled = false; // pause is manual; resume stays available even when budget is spent
+  $('startpause').disabled = exhausted; // budget cap: reset counters or raise the budget to continue
+  $('startpause').title = exhausted ? 'Budget expended. Reset counters or raise the budget before resuming.' : '';
   const t = $('transcript');
   const atBottom = t.scrollHeight - t.scrollTop - t.clientHeight < 40;
   t.innerHTML = s.messages.map(m => {

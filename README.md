@@ -100,13 +100,26 @@ limit, the oldest turns are trimmed and a short `(older turns trimmed; ...)`
 banner replaces the header; the session thread and transcript still hold the
 full history.
 
+The read cursor belongs to the session that earned it. Changing a seat's
+`session_id` resets that seat's cursor and marks it fresh: the replacement
+session starts with an empty Cherry thread, so its first blob replays recent
+room history up to the bridge limit — **including the seat's own past
+replies**, which the old thread was the only holder of. A session switched
+mid-turn keeps the old reply in the room, and the replacement session still
+gets that fresh replay on its next turn. A failed bridge does not consume
+freshness, because freshness is a comparison of the stored session stamp
+against the current `session_id`, not a one-shot flag.
+
 ## Features
 
 - **Modes:** Start-Stop vs Continuous toggle.
 - **Budget:** 3/6/9/12/15/18 **agent turns** (operator messages never count).
-  Budget is a pure auto-stop; invalid stored budgets coerce to 3 on load.
-- **Pause / Resume:** manual brake independent of the budget; resume works
-  even after exhaustion.
+  Budget is a hard auto-stop; invalid stored budgets coerce to 3 on load.
+- **Pause / Resume:** manual brake. An exhausted room stays paused and shows
+  `Budget expended. Reset counters or raise the budget before resuming.`
+  (status line and Resume tooltip);
+  Resume is refused while the budget is spent, and lifting the cap (higher
+  budget or Reset counters) resumes it.
 - **Counters:** `turns` (all turns ever) and `budget` (used/limit) plus rounds,
   independent readouts.
 - **Two resets:** **Reset counters** zeroes both counters (keeps transcript
@@ -152,7 +165,7 @@ All endpoints except `/` require header `X-PackChat-Auth: <user-pass>`.
 |---|---|---|---|
 | GET | `/api/state` | — | Full state: `messages`, `queue_next`, `paused`, `mode`, `budget`, `turns_used`, `turns_total`, `pass_round`, `open_question`, `pending`, `quiet_hours`, `quiet_paused`, `seats`, `ui_build` |
 | POST | `/api/user` | `{"text": "..."}` | Operator message; queues only when an agent is truly mid-generation |
-| POST | `/api/pause` | `{"paused": true\|false}` | Manual brake / resume |
+| POST | `/api/pause` | `{"paused": true\|false}` | Manual brake / resume (resume refused while the budget is exhausted) |
 | POST | `/api/mode` | `{"mode": "startstop"\|"continuous"}` | Room mode |
 | POST | `/api/budget` | `{"budget": 3\|6\|9\|12\|15\|18}` | Agent-turn limit |
 | POST | `/api/seats` | `{"seats": {"agent1": {"session_id": "...", "enabled": true, "label": "..."}}}` | Seat config + display alias |
