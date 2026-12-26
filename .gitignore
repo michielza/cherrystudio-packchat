@@ -1,0 +1,8 @@
+node_modules/
+__pycache__/
+*.sqlite3
+.runtime/
+state/
+*.log
+user-pass.txt
+legacy-names.json

@@ -1,0 +1,7 @@
+{
+  "seats": {
+    "agent1": {"session_id": "", "enabled": true},
+    "agent2": {"session_id": "", "enabled": true},
+    "agent3": {"session_id": "", "enabled": true}
+  }
+}
